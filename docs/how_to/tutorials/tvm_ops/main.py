@@ -9,7 +9,7 @@ import torch
 
 from mlp import RelaxModel, RelaxModel2
 from dispatch import get_cublas_info
-from tuning import apply_tuning, get_tuned_schema
+from tuning import apply_tuning, apply_tuning_post, get_tuned_schema
 import pipeline
 
 ######################################################################
@@ -17,7 +17,7 @@ import pipeline
 get_cublas_info()
 
 input_shape = (1, 2560)
-mod, params = RelaxModel2(dtype="bfloat16").export_tvm({
+mod, params = RelaxModel(dtype="bfloat16").export_tvm({
     "forward": {"x": nn.spec.Tensor(input_shape, "bfloat16")}
 })
 mod.show()
@@ -37,8 +37,13 @@ target = tvm.target.Target.from_device(device)
 # Deploy the Optimized Model
 # --------------------------
 # We can build and deploy the optimized model to the TVM runtime.
+with target:
+    mod = relax.get_pipeline("opt_mlp")(mod)
 
-ex = tvm.compile(mod, target=target, relax_pipeline=relax.get_pipeline("opt_mlp"))
+mod = apply_tuning_post(mod, target, trials=100)#, work_dir="./tuning_record"
+mod.show()
+
+ex = tvm.compile(mod, target=target) # , relax_pipeline=relax.get_pipeline("opt_mlp")
 # dev = tvm.device("cuda", 0)
 vm = relax.VirtualMachine(ex, device)
 # Need to allocate data and params on GPU device
@@ -57,8 +62,8 @@ print(timing_res.results)
 
 ##########################################################
 
-WARNUP_ROUNDS = 1
-TEST_ROUNDS = 2
+WARNUP_ROUNDS = 100
+TEST_ROUNDS = 200
 
 # stream = torch.cuda.Stream()
 for _ in range(WARNUP_ROUNDS):

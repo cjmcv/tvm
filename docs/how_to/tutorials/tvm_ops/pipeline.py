@@ -4,9 +4,9 @@ from tvm import relax
 from tvm import dlight
 from tvm.relax import register_pipeline
 from tvm.relax.frontend import nn
+from tvm import tir
 
 from dispatch import CublasDispatch
-from tuning import MetaScheduleTuneApply
 
 from typing import List
 
@@ -38,7 +38,7 @@ def _pipeline(  # pylint: disable=too-many-arguments
         seq = tvm.transform.Sequential(
             [
                 # Phase 1. Passes on high-level operator graph
-                # We can enable cublas for further optimization
+                # We can enable cublas for further opt imization
                 relax.transform.FuseTransposeMatmul(),
                 CublasDispatch(),
                 
@@ -51,9 +51,11 @@ def _pipeline(  # pylint: disable=too-many-arguments
                 
                 # Phase 3. Passes on TIR
                 relax.transform.DeadCodeElimination(),
-                
-                # MetaSchedule
-                MetaScheduleTuneApply,
+                # === NEW 2 ===
+                # tir.transform.InjectSharedMemorySwizzle(),
+                tir.transform.InjectSoftwarePipeline(),
+                tir.transform.LoopPartition(),
+                tir.transform.VectorizeLoop(),
                 
                 # Phase 4. Low-level Optimizations
                 dlight.ApplyDefaultSchedule(
@@ -64,7 +66,14 @@ def _pipeline(  # pylint: disable=too-many-arguments
                     dlight.gpu.Fallback(),
                 ),
                 
+                # === NEW 3 ===
+                tir.transform.TransformMmaBufferLayout(),
+                # tir.transform.LowerCrossThreadReduction(),
+                
                 # Phase 5. Lowering to VM bytecode
+                # === NEW 4 ===
+                relax.transform.DataflowUseInplaceCalls(),
+
                 relax.transform.RewriteDataflowReshape(),
                 relax.transform.ToNonDataflow(),
                 relax.transform.RemovePurityChecking(),
@@ -77,6 +86,7 @@ def _pipeline(  # pylint: disable=too-many-arguments
                 relax.transform.VMShapeLower(),
                 relax.transform.AttachGlobalSymbol(),
                 relax.transform.AttachExternModules(ext_mods),
+                
             ]
         )
         mod = seq(mod)

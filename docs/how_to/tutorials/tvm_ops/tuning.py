@@ -6,27 +6,66 @@ from typing import Optional, Union, List
 
 import tvm
 from tvm import relax
+from tvm import meta_schedule as ms
+from tvm.meta_schedule.runner.config import EvaluatorConfig
 
-@tvm.transform.module_pass(opt_level=0)
-def MetaScheduleTuneApply(mod: tvm.ir.IRModule, _ctx) -> tvm.ir.IRModule:
-    if not _ctx.config.get("tune", False):
+def apply_tuning_post(mod: tvm.ir.IRModule,
+                      target,
+                      trials: int = 800,
+                      work_dir: Optional[str] = None):
+    if os.getenv("CI", "") == "true":
+        return mod
+    if work_dir is None:
+        work_dir = tempfile.mkdtemp(prefix="tune_post_")
+    else:
+        work_dir += datetime.now().strftime("/%m%d_%H%M/")
+
+    # 1. Keep PrimFunc, and drop extern
+    tune_mod = tvm.IRModule()
+    for gvar, func in mod.functions.items():
+        if isinstance(func, tvm.tir.PrimFunc) and "call_dltensor" not in str(func.body):
+            tune_mod[gvar] = func
+    if not tune_mod.functions:
+        print("[apply_tuning_post] no TIR can be tune")
         return mod
 
-    target      = _ctx.config.get("target", tvm.target.Target.current())
-    work_dir    = _ctx.config.get("tune_work_dir", "~/.tvm_tuning_logs/mlp")
-    trials      = _ctx.config.get("tune_trials", 800)
-
-    os.makedirs(work_dir, exist_ok=True)
-
-    # 1.  tuning
-    # func_filter=lambda name, func: (
-    #     "matmul" in name or "decode" in name or "attention" in name
-    # ),
-    relax.transform.MetaScheduleTuneTIR(work_dir=work_dir, max_trials_global=trials)(mod)
-
-    # 2.  apply
-    mod = relax.transform.MetaScheduleApplyDatabase(work_dir=work_dir)(mod)
+    # 2. tune ¡ú apply£¬ **without running any pipeline**
+    # database = ms.database.JSONDatabase(path_workload=os.path.join(work_dir, "workload.json"),
+    #                                     path_tuning_record=os.path.join(work_dir, "tuning_record.json"))
+    
+    max_workers = 6
+    builder = ms.builder.LocalBuilder(max_workers=max_workers)
+    print("max_workers:", builder.max_workers)
+    
+    database = ms.tune_tir(
+        mod=tune_mod,
+        target=target,
+        max_trials_global=trials,
+        num_trials_per_iter=64,
+        work_dir=work_dir,
+        builder=builder,
+        runner=ms.runner.LocalRunner(
+            evaluator_config=EvaluatorConfig(
+                number=3,
+                repeat=1,
+                min_repeat_ms=100,
+            )
+        )#,
+        # cost_model=ms.cost_model.XGBModel(
+        #     extractor=ms.feature_extractor.PerStoreFeature(),
+        #     adaptive_training=False,
+        # ),
+        # strategy=ms.search_strategy.EvolutionarySearch(),
+        # post_optimization=True,  # testing post optmization
+    )
+    
+    sch = ms.tir_integration.compile_tir(database, tune_mod, target)
     return mod
+
+    # # 3. inplace replace
+    # for gvar, func in tuned_sub.functions.items():
+    #     mod[gvar] = func
+    # return mod
 
     
 def apply_tuning(mod: tvm.IRModule, 
